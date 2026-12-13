@@ -96,6 +96,7 @@ async function poll() {
       log('alerts not sent (group=%s alerts=%s):', config.groupJid, config.alerts, out);
     }
   }
+  try { await maybeDaySummary(gw, fixtures); } catch (e) { log('day summary error', e.message); }
   // Only persist after a send attempt so a crash mid-send may re-send rather than skip
   writeJSON(STATE_FILE, state);
 }
@@ -109,6 +110,9 @@ function nextIntervalMs() {
   // Waiting for provisional bonus after FT
   const awaitingBonus = lastFixtures.some(f => f.finished_provisional && !state.fixtures[String(f.id)]?.bonusPosted);
   if (awaitingBonus) return 120e3;
+  // Waiting to send the end-of-day summary
+  const ds = state.daySummary;
+  if (ds && Object.keys(ds.finishedAt || {}).some(k => !ds.sent.includes(k))) return 120e3;
   return 10 * 60e3;
 }
 
@@ -206,6 +210,34 @@ function fixturesText() {
   return `📅 *GW${gw} fixtures* (IST)\n${rows.join('\n')}`;
 }
 
+let allFixturesCache = { at: 0, data: null };
+async function getAllFixtures() {
+  if (allFixturesCache.data && Date.now() - allFixturesCache.at < 3600e3) return allFixturesCache.data;
+  const data = await getJSON('/fixtures/');
+  allFixturesCache = { at: Date.now(), data };
+  return data;
+}
+
+function kickoffISTFull(iso) {
+  return new Date(iso).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+}
+
+function nextFixturesText(teamId, fixtures, count = 3) {
+  const upcoming = fixtures
+    .filter(f => !f.started && (f.team_h === teamId || f.team_a === teamId))
+    .sort((a, b) => new Date(a.kickoff_time || '2999-01-01') - new Date(b.kickoff_time || '2999-01-01'))
+    .slice(0, count);
+  if (!upcoming.length) return '';
+  const rows = upcoming.map(f => {
+    const home = f.team_h === teamId;
+    const opp = names.team(home ? f.team_a : f.team_h);
+    const fdr = home ? f.team_h_difficulty : f.team_a_difficulty;
+    const when = f.kickoff_time ? kickoffISTFull(f.kickoff_time) + ' IST' : 'TBC';
+    return `${opp} (${home ? 'H' : 'A'}, FDR ${fdr}) ${when}`;
+  });
+  return `\nNext: ${rows.join(' · ')}`;
+}
+
 async function playerText(q) {
   if (!q) return '👤 Which player? Add a name after the command, e.g. *!player salah* or *!player bruno*.';
   const found = findPlayers(q);
@@ -214,6 +246,8 @@ async function playerText(q) {
   const gw = currentEvent(bootstrap);
   const live = await getLive(gw);
   const byId = new Map(live.elements.map(e => [e.id, e.stats]));
+  let fixtures = [];
+  try { fixtures = await getAllFixtures(); } catch (e) { log('fixtures fetch failed', e.message); }
   return found.map(e => {
     const s = byId.get(e.id) || {};
     const bits = [`${s.total_points ?? 0} pts`, `${s.minutes ?? 0} mins`];
@@ -224,7 +258,7 @@ async function playerText(q) {
     if (s.defensive_contribution) bits.push(`${s.defensive_contribution} DC`);
     if (s.yellow_cards) bits.push('🟨');
     if (s.red_cards) bits.push('🟥');
-    return `👤 *${names.player(e.id)}* £${(e.now_cost / 10).toFixed(1)}m\nGW${gw}: ${bits.join(', ')}\nSeason: ${e.total_points} pts, form ${e.form}, ${e.selected_by_percent}% owned`;
+    return `👤 *${names.player(e.id)}* £${(e.now_cost / 10).toFixed(1)}m\nGW${gw}: ${bits.join(', ')}\nSeason: ${e.total_points} pts, form ${e.form}, ${e.selected_by_percent}% owned${nextFixturesText(e.team, fixtures)}`;
   }).join('\n\n');
 }
 
@@ -295,7 +329,8 @@ async function maybeRefreshLeague() {
 async function standingsText() {
   if (!config.league?.id) return 'No league set. An admin can load one with *!league <league ID>*.';
   const d = await getJSON(`/leagues-classic/${config.league.id}/standings/`);
-  const rows = d.standings.results.slice(0, 30).map(r => `${r.rank}. ${r.player_name.split(/\s+/)[0]} (${r.entry_name}) ${r.total}  [GW ${r.event_total}]`);
+  const gw = bootstrap ? currentEvent(bootstrap) : null;
+  const rows = d.standings.results.slice(0, 30).map(r => `${r.rank}. ${r.player_name.split(/\s+/)[0]} (${r.entry_name}) ${r.total} pts (${gw ? `GW${gw}` : 'this GW'}: ${r.event_total})`);
   return `📊 *${d.league.name}* standings\n${rows.join('\n')}`;
 }
 
@@ -384,6 +419,126 @@ async function tableText() {
 }
 
 
+// ---------- End-of-day league summary ----------
+// A "block" is a run of fixtures with kick-offs less than 7h apart (one matchday evening).
+// After the last match of a block finishes, post one wrap-up: best/worst of the day and blunders.
+function fixtureBlocks(fixtures) {
+  const sorted = [...fixtures].filter(f => f.kickoff_time).sort((a, b) => new Date(a.kickoff_time) - new Date(b.kickoff_time));
+  const blocks = [];
+  for (const f of sorted) {
+    const last = blocks[blocks.length - 1];
+    if (last && new Date(f.kickoff_time) - new Date(last[last.length - 1].kickoff_time) < 7 * 3600e3) last.push(f);
+    else blocks.push([f]);
+  }
+  return blocks;
+}
+
+const blockKey = (gw, block) => `${gw}:${block[0].kickoff_time}`;
+
+async function livePointsByTeam(gw) {
+  const live = await getLive(gw);
+  const pts = new Map(live.elements.map(e => [e.id, e.stats.total_points]));
+  const out = {};
+  for (const m of allTeams()) {
+    const picks = await getPicks(m.teamId, gw);
+    const hits = picksCache.get(m.teamId)?.hits || 0;
+    out[m.teamId] = picks.reduce((s, p) => s + (pts.get(p.element) || 0) * p.multiplier, 0) - hits;
+  }
+  return out;
+}
+
+async function daySummaryText(gw, block) {
+  const mems = allTeams();
+  if (!mems.length) return null;
+  const live = await getLive(gw);
+  const stats = new Map(live.elements.map(e => [e.id, e.stats]));
+  const elOf = new Map(bootstrap.elements.map(e => [e.id, e]));
+  const blockTeams = new Set(block.flatMap(f => [f.team_h, f.team_a]));
+  const baseline = state.daySummary?.baseline?.[blockKey(gw, block)];
+  const current = baseline ? await livePointsByTeam(gw) : null;
+  const rows = [];
+  const blunders = [];
+  const captainNotes = [];
+  for (const m of mems) {
+    const picks = await getPicks(m.teamId, gw);
+    const ptsOf = p => stats.get(p.element)?.total_points || 0;
+    const minsOf = p => stats.get(p.element)?.minutes || 0;
+    const inBlock = p => blockTeams.has(elOf.get(p.element)?.team);
+    let today;
+    if (baseline && baseline[m.teamId] != null) today = current[m.teamId] - baseline[m.teamId];
+    else today = picks.reduce((s, p) => s + (inBlock(p) ? ptsOf(p) * p.multiplier : 0), 0);
+    rows.push({ name: m.name, today });
+    // Bench blunder: a bench player who hauled today while a starter who played blanked.
+    // Bench players who would autosub in for a non-playing starter do not count.
+    const starters = picks.filter(p => p.multiplier > 0);
+    const bench = picks.filter(p => p.multiplier === 0).sort((a, b) => a.position - b.position);
+    const dnp = starters.filter(p => inBlock(p) && minsOf(p) === 0);
+    let gkSlots = dnp.filter(p => elOf.get(p.element)?.element_type === 1).length;
+    let outSlots = dnp.length - gkSlots;
+    const playedStarters = starters.filter(p => inBlock(p) && minsOf(p) > 0);
+    const worstStarter = playedStarters.length ? Math.min(...playedStarters.map(ptsOf)) : null;
+    for (const b of bench) {
+      const isGk = elOf.get(b.element)?.element_type === 1;
+      if (isGk && gkSlots > 0) { gkSlots--; continue; }
+      if (!isGk && outSlots > 0) { outSlots--; continue; }
+      if (!inBlock(b) || minsOf(b) === 0 || worstStarter == null) continue;
+      const bp = ptsOf(b);
+      if (bp >= 8 && bp - worstStarter >= 5) blunders.push({ name: m.name, player: names.player(b.element), pts: bp, gap: bp - worstStarter });
+    }
+    const cap = picks.find(p => p.is_captain);
+    const vice = picks.find(p => p.is_vice_captain);
+    if (cap && vice && inBlock(cap) && minsOf(cap) > 0 && inBlock(vice)) {
+      const capPts = ptsOf(cap), vicePts = ptsOf(vice);
+      if (capPts <= 2 && vicePts >= 8) captainNotes.push({ name: m.name, cap: names.player(cap.element), capPts, vice: names.player(vice.element), vicePts });
+    }
+  }
+  rows.sort((a, b) => b.today - a.today);
+  const day = new Date(block[0].kickoff_time).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', weekday: 'long' });
+  const fmt = r => `${r.name} ${r.today >= 0 ? '+' : ''}${r.today}`;
+  const lines = [`🌙 *${day} wrap-up* (GW${gw})`];
+  lines.push(`📈 Best day: ${rows.slice(0, 3).map(fmt).join(', ')}`);
+  const worst = rows.slice(Math.max(3, rows.length - 2)).reverse();
+  if (worst.length) lines.push(`📉 Rough day: ${worst.map(fmt).join(', ')}. Someone had to be last.`);
+  blunders.sort((a, b) => b.gap - a.gap);
+  for (const b of blunders.slice(0, 2)) lines.push(`🪑 Bench crimes: ${b.name} left ${b.player} (${b.pts} pts) on the bench.`);
+  for (const c of captainNotes.slice(0, 1)) lines.push(`👑 Captain watch: ${c.name} captained ${c.cap} (${c.capPts} pts) while vice ${c.vice} got ${c.vicePts}.`);
+  return lines.join('\n');
+}
+
+async function maybeDaySummary(gw, fixtures) {
+  state.daySummary ||= { sent: [], baseline: {}, finishedAt: {} };
+  const ds = state.daySummary;
+  const blocks = fixtureBlocks(fixtures);
+  const now = Date.now();
+  const deadline = new Date(bootstrap.events.find(e => e.id === gw)?.deadline_time || 0).getTime();
+  for (const block of blocks) {
+    const key = blockKey(gw, block);
+    const started = block.some(f => f.started);
+    const allFinished = block.every(f => f.finished_provisional);
+    // Baseline snapshot shortly before the block kicks off (after the deadline so picks exist).
+    // Only within 3h of kick-off, so earlier blocks' points are already in the baseline.
+    if (!started && now > deadline && new Date(block[0].kickoff_time) - now < 3 * 3600e3 && !ds.baseline[key] && allTeams().length) {
+      try { ds.baseline[key] = await livePointsByTeam(gw); log('day summary baseline taken', key); }
+      catch (e) { log('day summary baseline failed', e.message); }
+    }
+    if (!allFinished || ds.sent.includes(key)) continue;
+    const lastKickoff = Math.max(...block.map(f => new Date(f.kickoff_time).getTime()));
+    if (now - lastKickoff > 8 * 3600e3) { ds.sent.push(key); continue; } // too stale to wrap up
+    if (!ds.finishedAt[key]) { ds.finishedAt[key] = now; continue; }
+    if (now - ds.finishedAt[key] < 10 * 60e3) continue; // let provisional bonus settle
+    const text = await daySummaryText(gw, block);
+    ds.sent.push(key);
+    if (text && config.groupJid && config.alerts !== false) {
+      if (connected) await send(config.groupJid, text, true);
+      else { pending.push(text); log('queued day summary (offline)'); }
+    } else if (text) log('day summary not sent (group/alerts off):', text);
+  }
+  ds.sent = ds.sent.slice(-30);
+  const liveKeys = new Set(blocks.map(b => blockKey(gw, b)));
+  for (const k of Object.keys(ds.baseline)) if (!liveKeys.has(k)) delete ds.baseline[k];
+  for (const k of Object.keys(ds.finishedAt)) if (!liveKeys.has(k)) delete ds.finishedAt[k];
+}
+
 function whoamiText() {
   const lg = config.league?.name ? '*' + config.league.name + '*' : 'this league';
   return [
@@ -412,6 +567,7 @@ const HELP = [
   '!captain - most captained',
   '!table - live gameweek points for the league',
   '!standings - season standings for the league',
+  '!summary - latest end-of-day league wrap-up',
   '!whoami - who is this bot?',
   '!help - this list',
 ].join('\n');
@@ -430,7 +586,7 @@ const ADMIN_HELP = [
   '!adminhelp - this list (sent privately if asked in a group)',
 ].join('\n');
 
-const PUBLIC_CMDS = ['ping', 'test', 'scores', 'fixtures', 'next', 'deadline', 'player', 'transfers', 'captain', 'myteam', 'unlink', 'table', 'standings', 'whoami', 'help'];
+const PUBLIC_CMDS = ['ping', 'test', 'scores', 'fixtures', 'next', 'deadline', 'player', 'transfers', 'captain', 'myteam', 'unlink', 'table', 'standings', 'summary', 'whoami', 'help'];
 const ALL_ADMIN_CMDS = ['reconnect', 'start', 'stop', 'here', 'teams', 'removeteam', 'admin', 'admins', 'league', 'adminhelp'];
 
 function lev(a, b) {
@@ -451,7 +607,7 @@ function suggest(word, admin) {
 const ALIASES = {
   score: 'scores', results: 'scores', fixture: 'fixtures', games: 'fixtures', matches: 'fixtures', kickoff: 'next',
   dl: 'deadline', gw: 'deadline', transfer: 'transfers', cap: 'captain', capt: 'captain', team: 'myteam', link: 'myteam',
-  rank: 'standings', ranks: 'standings', points: 'table', live: 'table', pts: 'table', commands: 'help', cmds: 'help', whoareyou: 'whoami', about: 'whoami', bot: 'whoami', menu: 'help', status: 'test', pause: 'stop', resume: 'start',
+  rank: 'standings', ranks: 'standings', points: 'table', live: 'table', pts: 'table', wrapup: 'summary', wrap: 'summary', commands: 'help', cmds: 'help', whoareyou: 'whoami', about: 'whoami', bot: 'whoami', menu: 'help', status: 'test', pause: 'stop', resume: 'start',
 };
 
 const toJid = n => `${String(n).replace(/\D/g, '')}@s.whatsapp.net`;
@@ -504,6 +660,13 @@ async function handleCommand(jid, raw, ctx = { ids: [], pushName: '' }) {
       return send(jid, await tableText());
     case 'standings':
       return send(jid, await standingsText());
+    case 'summary': {
+      const gw = currentEvent(bootstrap);
+      const blocks = fixtureBlocks(lastFixtures).filter(b => b.every(f => f.finished_provisional));
+      if (!blocks.length) return send(jid, 'No finished matchday to wrap up yet this gameweek.');
+      const text = await daySummaryText(gw, blocks[blocks.length - 1]);
+      return send(jid, text || 'No league teams loaded yet.');
+    }
     case 'league': {
       if (!arg) return send(jid, config.league?.id ? `League: *${config.league.name}* (ID ${config.league.id}), ${Object.keys(config.leagueTeams).length} teams. Send *!league ${config.league.id}* to refresh.` : 'Use *!league 123456* with the number from the league URL: fantasy.premierleague.com/leagues/*123456*/standings/c');
       const id = Number(arg.replace(/\D/g, ''));
