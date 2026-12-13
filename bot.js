@@ -23,6 +23,31 @@ let sock = null;
 let connected = false;
 let pairingRequested = false;
 const pending = [];
+let lastHealthyAt = Date.now();
+let reconnecting = false;
+
+function forceReconnect(reason) {
+  if (reconnecting) return;
+  reconnecting = true;
+  log('forcing reconnect:', reason);
+  connected = false;
+  try { sock?.ev.removeAllListeners(); } catch {}
+  try { sock?.end(new Error(reason)); } catch {}
+  try { sock?.ws?.close(); } catch {}
+  setTimeout(() => { reconnecting = false; startSocket().catch(e => log('restart failed', e.message)); }, 3000);
+}
+
+// Every 2 minutes, ask WhatsApp something small. If it doesn't answer, the link is a zombie: rebuild it.
+setInterval(async () => {
+  if (process.env.DRYRUN || reconnecting || !sock) return;
+  if (!connected) { if (Date.now() - lastHealthyAt > 3 * 60e3) forceReconnect('not connected for 3 min'); return; }
+  try {
+    const me = (sock.user?.id || '').replace(/:\d+@/, '@');
+    await withTimeout(sock.onWhatsApp(me.split('@')[0]), 20e3, 'health check');
+    lastHealthyAt = Date.now();
+  } catch (e) { forceReconnect(e.message); }
+}, 2 * 60e3);
+
 
 // ---------- FPL data ----------
 let bootstrap = null, names = null, bootstrapAt = 0, lastFixtures = [], lastPollAt = 0, lastPollError = null;
@@ -65,7 +90,7 @@ async function poll() {
 
   if (out.length) {
     if (config.groupJid && config.alerts !== false) {
-      if (connected) for (const m of out) await send(config.groupJid, m);
+      if (connected) for (const m of out) await send(config.groupJid, m, true);
       else { pending.push(...out); log('queued', out.length, 'alerts (offline)'); }
     } else {
       log('alerts not sent (group=%s alerts=%s):', config.groupJid, config.alerts, out);
@@ -93,10 +118,20 @@ async function pollLoop() {
 }
 
 // ---------- WhatsApp ----------
-async function send(jid, text) {
+const withTimeout = (p, ms, what) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(what + ' timed out')), ms))]);
+
+async function send(jid, text, isAlert = false) {
   if (process.env.DRYRUN) { console.log(`--- [${jid}]\n${text}`); return; }
-  try { await sock.sendMessage(jid, { text }); log('sent ->', jid, text.replace(/\n/g, ' | ')); }
-  catch (e) { log('send failed', e.message); }
+  try {
+    if (!connected) throw new Error('not connected');
+    await withTimeout(sock.sendMessage(jid, { text }), 20e3, 'send');
+    lastHealthyAt = Date.now();
+    log('sent ->', jid, text.replace(/\n/g, ' | '));
+  } catch (e) {
+    log('send failed', e.message);
+    if (isAlert) pending.push(text);
+    forceReconnect('send failed');
+  }
 }
 
 function fmtUptime() {
@@ -391,11 +426,12 @@ const ADMIN_HELP = [
   '!removeteam <team ID> - remove someone\'s team',
   '!admin add <number> / !admin remove <number> - manage admins',
   '!admins - list admins',
+  '!reconnect - force a fresh WhatsApp connection',
   '!adminhelp - this list (sent privately if asked in a group)',
 ].join('\n');
 
 const PUBLIC_CMDS = ['ping', 'test', 'scores', 'fixtures', 'next', 'deadline', 'player', 'transfers', 'captain', 'myteam', 'unlink', 'table', 'standings', 'whoami', 'help'];
-const ALL_ADMIN_CMDS = ['start', 'stop', 'here', 'teams', 'removeteam', 'admin', 'admins', 'league', 'adminhelp'];
+const ALL_ADMIN_CMDS = ['reconnect', 'start', 'stop', 'here', 'teams', 'removeteam', 'admin', 'admins', 'league', 'adminhelp'];
 
 function lev(a, b) {
   const d = Array.from({ length: a.length + 1 }, (_, i) => [i, ...Array(b.length).fill(0)]);
@@ -522,6 +558,10 @@ async function handleCommand(jid, raw, ctx = { ids: [], pushName: '' }) {
       if (!jid.endsWith('@g.us')) return send(jid, 'Send "!here" inside the group you want updates in.');
       config.groupJid = jid; writeJSON(CONFIG_FILE, config);
       return send(jid, '👍 Match updates will be posted in this group.');
+    case 'reconnect':
+      await send(jid, '🔄 Reconnecting to WhatsApp...');
+      forceReconnect('admin asked');
+      return null;
     case 'stop':
       config.alerts = false; writeJSON(CONFIG_FILE, config);
       return send(jid, '🔕 Match alerts paused. Send !start to resume.');
@@ -585,6 +625,8 @@ async function startSocket() {
     auth,
     logger: pino({ level: 'silent' }),
     browser: Browsers.macOS('Chrome'),
+    keepAliveIntervalMs: 15000,
+    connectTimeoutMs: 30000,
     markOnlineOnConnect: false,
     syncFullHistory: false,
   });
@@ -604,7 +646,9 @@ async function startSocket() {
     if (connection === 'open') {
       connected = true;
       log('WhatsApp connected as', sock.user?.id);
-      while (pending.length && config.groupJid) await send(config.groupJid, pending.shift());
+      lastHealthyAt = Date.now();
+      const queued = pending.splice(0);
+      for (const m of queued) if (config.groupJid) await send(config.groupJid, m, true);
       try { fs.unlinkSync(path.join(DIR, 'pairing-code.txt')); } catch {}
     }
     if (connection === 'close') {
@@ -615,13 +659,19 @@ async function startSocket() {
         log('Logged out. Delete the auth folder and restart to pair again.');
         return;
       }
-      setTimeout(startSocket, 5000);
+      if (!reconnecting) setTimeout(startSocket, 5000);
     }
   });
 
-  sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
+  sock.ev.on('messages.upsert', async ({ messages: msgs, type }) => {
+    let messages = msgs;
+    lastHealthyAt = Date.now();
+    if (type !== 'notify') {
+      messages = messages.filter(m => Date.now() / 1000 - Number(m.messageTimestamp || 0) < 180);
+      if (!messages.length) return;
+    }
     for (const m of messages) {
+      log('in', m.key.remoteJid, m.key.remoteJidAlt || '', m.key.fromMe ? 'fromMe' : '', m.message ? Object.keys(m.message).join(',') : `NO-MESSAGE stub=${m.messageStubType} ${m.messageStubParameters || ''}`, JSON.stringify(textOf(m)).slice(0, 40));
       if (!m.message || m.key.fromMe) continue;
       const text = textOf(m);
       if (!text || !text.trim().startsWith('!') || text.length > 60) continue;
