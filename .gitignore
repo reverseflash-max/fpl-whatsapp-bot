@@ -1,0 +1,14 @@
+# Whitelist approach: ignore everything, then allow only the files meant to be public.
+# Anything new (logins, configs, logs, state) stays private by default.
+*
+!.gitignore
+!README.md
+!LICENSE
+!bot.js
+!fpl.js
+!package.json
+!package-lock.json
+!config.example.json
+!start.cmd
+!stop.cmd
+!run-hidden.vbs
