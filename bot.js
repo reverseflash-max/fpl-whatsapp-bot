@@ -2,6 +2,7 @@
 import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers } from 'baileys';
 import pino from 'pino';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getJSON, diffFixture, makeNames, currentEvent, scoreline } from './fpl.js';
@@ -10,6 +11,7 @@ const DIR = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_FILE = path.join(DIR, process.env.DRYRUN ? 'config.dry.json' : 'config.json');
 const STATE_FILE = path.join(DIR, process.env.DRYRUN ? 'state.dry.json' : 'state.json');
 const AUTH_DIR = path.join(DIR, 'auth');
+const TIPS_FILE = path.join(DIR, process.env.DRYRUN ? 'tips.dry.txt' : 'tips.txt');
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const readJSON = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
@@ -137,6 +139,32 @@ async function send(jid, text, isAlert = false) {
     forceReconnect('send failed');
   }
 }
+
+// ---------- Weekly brief (!tips) ----------
+// Muse drops a fresh briefing into tips.txt after the Friday press
+// conferences. The bot posts it to the group once per new version and
+// serves it on demand via !tips.
+function readTips() {
+  try {
+    const text = fs.readFileSync(TIPS_FILE, 'utf8').trim();
+    return text || null;
+  } catch { return null; }
+}
+
+async function maybePostTips() {
+  if (process.env.DRYRUN) return;
+  const text = readTips();
+  if (!text) return;
+  const hash = crypto.createHash('sha256').update(text).digest('hex');
+  if (state.tipsHash === hash) return;
+  if (!config.groupJid || config.alerts === false) return;
+  state.tipsHash = hash;
+  writeJSON(STATE_FILE, state);
+  if (connected) await send(config.groupJid, text, true);
+  else { pending.push(text); log('queued weekly brief (offline)'); }
+}
+
+setInterval(() => { maybePostTips().catch(e => log('tips error', e.message)); }, 60e3);
 
 function fmtUptime() {
   const s = Math.floor((Date.now() - startedAt) / 1000);
@@ -568,6 +596,7 @@ const HELP = [
   '!table - live gameweek points for the league',
   '!standings - season standings for the league',
   '!summary - latest end-of-day league wrap-up',
+  '!tips - this week\'s community brief',
   '!whoami - who is this bot?',
   '!help - this list',
 ].join('\n');
@@ -660,6 +689,8 @@ async function handleCommand(jid, raw, ctx = { ids: [], pushName: '' }) {
       return send(jid, await tableText());
     case 'standings':
       return send(jid, await standingsText());
+    case 'tips':
+      return send(jid, readTips() || 'No weekly brief yet. It lands on Friday evening after the press conferences.');
     case 'summary': {
       const gw = currentEvent(bootstrap);
       const blocks = fixtureBlocks(lastFixtures).filter(b => b.every(f => f.finished_provisional));
