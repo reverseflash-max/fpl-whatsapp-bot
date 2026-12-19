@@ -166,6 +166,28 @@ async function maybePostTips() {
 
 setInterval(() => { maybePostTips().catch(e => log('tips error', e.message)); }, 60e3);
 
+// ---------- Deadline reminder ----------
+// One nudge to the group an hour before each gameweek deadline.
+async function maybeDeadlineReminder() {
+  if (process.env.DRYRUN) return;
+  if (!config.groupJid || config.alerts === false) return;
+  await freshBootstrap(30 * 60e3);
+  const now = Date.now();
+  const ev = bootstrap.events.find(e => new Date(e.deadline_time) > now);
+  if (!ev || state.deadlineReminded === ev.id) return;
+  const ms = new Date(ev.deadline_time) - now;
+  if (ms > 60 * 60e3) return;
+  state.deadlineReminded = ev.id;
+  writeJSON(STATE_FILE, state);
+  const mins = Math.round(ms / 60e3);
+  const when = mins >= 55 ? '1 hour' : `${mins} minutes`;
+  const text = `⏰ ${when} to the GW${ev.id} deadline everyone. Get those transfers in.`;
+  if (connected) await send(config.groupJid, text, true);
+  else { pending.push(text); log('queued deadline reminder (offline)'); }
+}
+
+setInterval(() => { maybeDeadlineReminder().catch(e => log('deadline reminder error', e.message)); }, 60e3);
+
 function fmtUptime() {
   const s = Math.floor((Date.now() - startedAt) / 1000);
   const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
