@@ -12,6 +12,7 @@ const CONFIG_FILE = path.join(DIR, process.env.DRYRUN ? 'config.dry.json' : 'con
 const STATE_FILE = path.join(DIR, process.env.DRYRUN ? 'state.dry.json' : 'state.json');
 const AUTH_DIR = path.join(DIR, 'auth');
 const TIPS_FILE = path.join(DIR, process.env.DRYRUN ? 'tips.dry.txt' : 'tips.txt');
+const SCOUT_FILE = path.join(DIR, process.env.DRYRUN ? 'scout.dry.txt' : 'scout.txt');
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 const readJSON = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
@@ -166,6 +167,20 @@ async function maybePostTips() {
 
 setInterval(() => { maybePostTips().catch(e => log('tips error', e.message)); }, 60e3);
 
+// ---------- Scout Selection (!scout) ----------
+// Muse drops the Premier League Scout Selection XI for the upcoming
+// gameweek into scout.txt a day or two before the deadline. The deadline
+// reminder appends it, and !scout serves it on demand. The file carries
+// its gameweek in the heading so a stale XI is never appended.
+function readScout(gw = null) {
+  try {
+    const text = fs.readFileSync(SCOUT_FILE, 'utf8').trim();
+    if (!text) return null;
+    if (gw !== null && !text.includes(`GW${gw}`)) return null;
+    return text;
+  } catch { return null; }
+}
+
 // ---------- Deadline reminder ----------
 // One nudge to the group an hour before each gameweek deadline.
 async function maybeDeadlineReminder() {
@@ -181,7 +196,8 @@ async function maybeDeadlineReminder() {
   writeJSON(STATE_FILE, state);
   const mins = Math.round(ms / 60e3);
   const when = mins >= 55 ? '1 hour' : `${mins} minutes`;
-  const text = `⏰ ${when} to the GW${ev.id} deadline everyone. Get those transfers in.`;
+  const scout = readScout(ev.id);
+  const text = `⏰ ${when} to the GW${ev.id} deadline everyone. Get those transfers in.` + (scout ? `\n\n${scout}` : '');
   if (connected) await send(config.groupJid, text, true);
   else { pending.push(text); log('queued deadline reminder (offline)'); }
 }
@@ -619,6 +635,7 @@ const HELP = [
   '!standings - season standings for the league',
   '!summary - latest end-of-day league wrap-up',
   '!tips - this week\'s community brief',
+  '!scout - Scout Selection best XI for this week',
   '!whoami - who is this bot?',
   '!help - this list',
 ].join('\n');
@@ -637,7 +654,7 @@ const ADMIN_HELP = [
   '!adminhelp - this list (sent privately if asked in a group)',
 ].join('\n');
 
-const PUBLIC_CMDS = ['ping', 'test', 'scores', 'fixtures', 'next', 'deadline', 'player', 'transfers', 'captain', 'myteam', 'unlink', 'table', 'standings', 'summary', 'whoami', 'help'];
+const PUBLIC_CMDS = ['ping', 'test', 'scores', 'fixtures', 'next', 'deadline', 'player', 'transfers', 'captain', 'myteam', 'unlink', 'table', 'standings', 'summary', 'tips', 'scout', 'whoami', 'help'];
 const ALL_ADMIN_CMDS = ['reconnect', 'start', 'stop', 'here', 'teams', 'removeteam', 'admin', 'admins', 'league', 'adminhelp'];
 
 function lev(a, b) {
@@ -713,6 +730,8 @@ async function handleCommand(jid, raw, ctx = { ids: [], pushName: '' }) {
       return send(jid, await standingsText());
     case 'tips':
       return send(jid, readTips() || 'No weekly brief yet. It lands on Friday evening after the press conferences.');
+    case 'scout':
+      return send(jid, readScout() || 'No Scout Selection yet. It usually lands a day or two before the deadline.');
     case 'summary': {
       const gw = currentEvent(bootstrap);
       const blocks = fixtureBlocks(lastFixtures).filter(b => b.every(f => f.finished_provisional));
